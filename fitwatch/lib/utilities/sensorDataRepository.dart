@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:intl/intl.dart';
 import 'package:fitwatch/utilities/databaseHelper.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:synchronized/synchronized.dart'; // Add this package to pubspec.yaml
 
 class SensorDataRepository {
   static final SensorDataRepository _instance =
@@ -9,59 +11,94 @@ class SensorDataRepository {
   SensorDataRepository._internal(this.dbHelper);
 
   final DatabaseHelper dbHelper;
-  final StreamController<List<Map<String, dynamic>>> _dataController =
+  final _lock = Lock(); // Mutex for database access
+
+  // --- STREAM CONTROLLERS ---
+  final StreamController<List<Map<String, dynamic>>> _controllerDevice1 =
       StreamController.broadcast();
 
-  // SensorDataRepository(this.dbHelper);
+  final StreamController<List<Map<String, dynamic>>> _controllerDevice2 =
+      StreamController.broadcast();
+
+  // --- STREAMING LOGIC ---
 
   Stream<List<Map<String, dynamic>>> getRealtimeDataStream(
-      {int limit = 10000}) {
-    // Initial data load
-    // This will fetch the latest data and emit it to the stream
-    print("Fetching initial data for stream...");
-    getRawData(limit: limit).then(_dataController.add);
-
-    // Return the stream for UI
-    return _dataController.stream;
-  }
-
-  // Insert raw sensor data
-  Future<int> insertRawData(Map<String, dynamic> data) async {
-    // print("Insterting data to DB...");
-    final db = await dbHelper.database;
-    final id = await db.insert('raw_logs', data);
-
-    // Notify listeners of new data
-    // getRawData(limit: 100).then(_dataController.add);
-
-    getRawData(limit: 500).then((data) {
-      // print("Emitting data stream of size: ${data.length}");
-      _dataController.add(data);
-    });
-    return id;
-  }
-
-  Future<void> printAllTableContents() async {
-    final db = await dbHelper.database;
-
-    // Get all table names (excluding system tables)
-    final tables = await db.rawQuery(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
-    );
-
-    for (final table in tables) {
-      final tableName = table['name'];
-      final data = await db.query(tableName.toString());
-
-      print('\n===== TABLE: $tableName =====');
-      for (var row in data) {
-        print(row);
+      {String tableName = 'device1_logs', int limit = 1000}) {
+    // 1. Send the current data immediately (Initial Load)
+    getRawData(tableName: tableName, limit: limit).then((data) {
+      if (tableName == 'device1_logs') {
+        _controllerDevice1.add(data);
+      } else {
+        _controllerDevice2.add(data);
       }
+    });
+
+    // 2. Return the correct stream "Pipe"
+    if (tableName == 'device1_logs') {
+      return _controllerDevice1.stream;
+    } else {
+      return _controllerDevice2.stream;
     }
   }
 
-  // Get raw data for analysis
+  // --- DUAL DEVICE INSERTION LOGIC ---
+
+  Future<int> insertRawData(String tableName, Map<String, dynamic> data) async {
+    final db = await dbHelper.database;
+    try {
+      final id = await db.insert(tableName, data,
+          conflictAlgorithm: ConflictAlgorithm.replace);
+
+      // Notify listeners (Optional: You might want to separate streams for d1/d2)
+      // For now, we refresh the view for the table that was just updated
+      getRawData(tableName: tableName, limit: 500).then((data) {
+        if (tableName == 'device1_logs') {
+          _controllerDevice1.add(data);
+        } else {
+          _controllerDevice2.add(data);
+        }
+      });
+
+      return id;
+    } catch (e) {
+      print("DB INSERT ERROR ($tableName): $e");
+      return -1;
+    }
+  }
+
+  Future<void> insertBatch(
+      String tableName, List<Map<String, dynamic>> batch) async {
+    if (batch.isEmpty) return;
+
+    // Wrap in a lock to prevent "Database is locked" errors
+    await _lock.synchronized(() async {
+      final db = await dbHelper.database;
+      await db.transaction((txn) async {
+        final batchOp = txn.batch();
+        for (final row in batch) {
+          // Ensure your 'row' map here actually contains 'predicted_activity'
+          // The map comes directly from HomePage, so it should be correct.
+          batchOp.insert(tableName, row,
+              conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        await batchOp.commit(noResult: true);
+      });
+    });
+
+    // Notify listeners
+    getRawData(tableName: tableName, limit: 500).then((data) {
+      if (tableName == 'device1_logs') {
+        _controllerDevice1.add(data);
+      } else {
+        _controllerDevice2.add(data);
+      }
+    });
+  }
+
+  // --- RETRIEVAL LOGIC ---
+
   Future<List<Map<String, dynamic>>> getRawData({
+    String tableName = 'device1_logs', // Default to device 1
     int? beforeId,
     DateTime? startDate,
     DateTime? endDate,
@@ -87,7 +124,7 @@ class SensorDataRepository {
     }
 
     return await db.query(
-      'raw_logs',
+      tableName,
       where: where,
       whereArgs: whereArgs,
       orderBy: 'timestamp DESC',
@@ -95,7 +132,140 @@ class SensorDataRepository {
     );
   }
 
-  // Update daily summary
+  // Fetch data for CSV export within a date range
+  Future<List<Map<String, dynamic>>> getDataForExport(
+      DateTime start, DateTime end) async {
+    final db = await dbHelper.database;
+
+    // 1. Fetch Device 1
+    final d1 = await db.query(
+      'device1_logs',
+      where: 'timestamp >= ? AND timestamp <= ?',
+      whereArgs: [start.toIso8601String(), end.toIso8601String()],
+      orderBy: 'timestamp ASC',
+    );
+
+    // 2. Fetch Device 2
+    final d2 = await db.query(
+      'device2_logs',
+      where: 'timestamp >= ? AND timestamp <= ?',
+      whereArgs: [start.toIso8601String(), end.toIso8601String()],
+      orderBy: 'timestamp ASC',
+    );
+
+    // 3. Label and Merge (Simple approach)
+    // For a cleaner CSV, you usually export two separate files,
+    // or you can return a combined list here.
+    List<Map<String, dynamic>> combined = [];
+
+    for (var row in d1) {
+      final newMap = Map<String, dynamic>.from(row);
+      newMap['device'] = 'Device_1';
+      combined.add(newMap);
+    }
+    for (var row in d2) {
+      final newMap = Map<String, dynamic>.from(row);
+      newMap['device'] = 'Device_2';
+      combined.add(newMap);
+    }
+
+    // Sort combined list by timestamp
+    combined.sort((a, b) => a['timestamp'].compareTo(b['timestamp']));
+
+    return combined;
+  }
+
+  Future<Map<String, Duration>> getTodayActivityDuration(
+      {String tableName = 'device1_logs'}) async {
+    final db = await dbHelper.database;
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+
+    final todayData = await db.query(
+      tableName,
+      columns: ['timestamp', 'activity'],
+      where: 'timestamp >= ?',
+      whereArgs: [todayStart.toIso8601String()],
+      orderBy: 'timestamp ASC',
+    );
+
+    final durations = <String, Duration>{
+      "walking": Duration.zero,
+      "walking_upstairs": Duration.zero,
+      "walking_downstairs": Duration.zero,
+      "sitting": Duration.zero,
+      "standing": Duration.zero,
+      "laying": Duration.zero,
+    };
+
+    const gapThreshold = Duration(seconds: 2);
+
+    String? currentActivity;
+    DateTime? segmentStartTime;
+    DateTime? lastTimestamp;
+
+    for (final entry in todayData) {
+      final entryActivity = entry['activity']?.toString().toLowerCase();
+      if (entryActivity == null || !durations.containsKey(entryActivity))
+        continue;
+
+      final entryTime = DateTime.parse(entry['timestamp'].toString());
+
+      if (currentActivity == null) {
+        currentActivity = entryActivity;
+        segmentStartTime = entryTime;
+      } else if (entryActivity != currentActivity ||
+          (lastTimestamp != null &&
+              entryTime.difference(lastTimestamp) > gapThreshold)) {
+        if (segmentStartTime != null && lastTimestamp != null) {
+          final duration = lastTimestamp.difference(segmentStartTime);
+          if (duration.inSeconds > 0) {
+            durations[currentActivity] = durations[currentActivity]! + duration;
+          }
+        }
+        currentActivity = entryActivity;
+        segmentStartTime = entryTime;
+      }
+      lastTimestamp = entryTime;
+    }
+
+    if (currentActivity != null &&
+        segmentStartTime != null &&
+        lastTimestamp != null) {
+      final duration = lastTimestamp.difference(segmentStartTime);
+      if (duration.inSeconds > 0) {
+        durations[currentActivity] = durations[currentActivity]! + duration;
+      }
+    }
+
+    return durations;
+  }
+
+  // --- PRESERVED DEBUGGING FUNCTION ---
+
+  Future<void> printAllTableContents() async {
+    final db = await dbHelper.database;
+
+    // Get all table names (excluding system tables)
+    final tables = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
+    );
+
+    for (final table in tables) {
+      final tableName = table['name'];
+      final data = await db.query(tableName.toString());
+
+      print('\n===== TABLE: $tableName =====');
+      for (var row in data) {
+        print(row);
+      }
+    }
+  }
+
+  // --- ANALYTICS & SUMMARIES (Compatible with Dual Device) ---
+  // Note: Analytics still rely on the 'activity' column which is shared/merged
+  // in the raw_logs table.
+
   Future<void> updateDailySummary(
       String date, String activity, int duration) async {
     final db = await dbHelper.database;
@@ -106,7 +276,7 @@ class SensorDataRepository {
     ''', [date, activity, date, activity, duration]);
   }
 
-  // Get weekly data (from daily summaries)
+  // Preserved: Get weekly data (from daily summaries)
   Future<List<Map<String, dynamic>>> getWeeklyData() async {
     final db = await dbHelper.database;
 
@@ -120,7 +290,6 @@ class SensorDataRepository {
     );
   }
 
-  // Update weekly summary
   Future<void> updateWeeklySummary(
       String weekId, String activity, int duration) async {
     final db = await dbHelper.database;
@@ -131,7 +300,6 @@ class SensorDataRepository {
     ''', [weekId, activity, weekId, activity, duration]);
   }
 
-  // Cleanup old data (keep only last 7 days of daily summaries and last 4 weeks of weekly summaries)
   Future<void> cleanupOldData() async {
     final db = await dbHelper.database;
 
@@ -152,7 +320,6 @@ class SensorDataRepository {
     );
   }
 
-  // Helper to get week ID (e.g., "2024-W27")
   String getWeekId(DateTime date) {
     final year = date.year;
     final weekNumber =
@@ -160,103 +327,27 @@ class SensorDataRepository {
     return '$year-W${weekNumber.toString().padLeft(2, '0')}';
   }
 
-  Future<Map<String, Duration>> getTodayActivityDuration() async {
-    final db = await dbHelper.database;
-    final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day);
+  // --- ROLLING SUMMARIES ---
 
-    // Query all logs for today ordered by timestamp
-    final todayData = await db.query(
-      'raw_logs',
-      where: 'timestamp >= ?',
-      whereArgs: [todayStart.toIso8601String()],
-      orderBy: 'timestamp ASC',
-    );
-
-    // Prepare durations map
-    final durations = <String, Duration>{
-      "walking": Duration.zero,
-      "walking_upstairs": Duration.zero,
-      "walking_downstairs": Duration.zero,
-      "sitting": Duration.zero,
-      "standing": Duration.zero,
-      "laying": Duration.zero,
-    };
-
-    // Parameters
-    const gapThreshold = Duration(seconds: 2); // treat >2s as a break
-
-    String? currentActivity;
-    DateTime? segmentStartTime;
-    DateTime? lastTimestamp;
-
-    for (final entry in todayData) {
-      final entryActivity = entry['activity']?.toString().toLowerCase();
-      if (!durations.containsKey(entryActivity)) continue;
-
-      final entryTime = DateTime.parse(entry['timestamp'].toString());
-
-      if (currentActivity == null) {
-        // Start first segment
-        currentActivity = entryActivity;
-        segmentStartTime = entryTime;
-      } else if (entryActivity != currentActivity ||
-          (lastTimestamp != null &&
-              entryTime.difference(lastTimestamp) > gapThreshold)) {
-        // Activity changed or gap detected, close previous segment
-        if (segmentStartTime != null && lastTimestamp != null) {
-          final duration = lastTimestamp.difference(segmentStartTime);
-          if (duration.inSeconds > 0) {
-            durations[currentActivity] = durations[currentActivity]! + duration;
-          }
-        }
-        // Start new segment
-        currentActivity = entryActivity;
-        segmentStartTime = entryTime;
-      }
-      lastTimestamp = entryTime;
-    }
-    // Add last segment if any
-    if (currentActivity != null &&
-        segmentStartTime != null &&
-        lastTimestamp != null) {
-      final duration = lastTimestamp.difference(segmentStartTime);
-      if (duration.inSeconds > 0) {
-        durations[currentActivity] = durations[currentActivity]! + duration;
-      }
-    }
-    //print all the durations
-    durations.forEach((activity, duration) {
-      print('$activity: ${duration.inSeconds} seconds');
-    });
-    return durations;
-  }
-
-  // Get rolling 7-day activity summary
-  /// Returns a map where keys are weekdays (e.g., 'Mon', 'Tue')
   Future<Map<String, Map<String, int>>> getRolling7DaysActivitySummary() async {
     final db = await dbHelper.database;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
-    // Collect last 7 days dates (including today)
     final List<DateTime> last7Days = List.generate(
       7,
       (i) => today.subtract(Duration(days: 6 - i)),
     );
 
-    // Format dates as 'yyyy-MM-dd' for database querying
     final List<String> dateStrings =
         last7Days.map((d) => DateFormat('yyyy-MM-dd').format(d)).toList();
 
-    // Query daily summaries for last 7 days
     final result = await db.query(
       'daily_summary',
       where: 'date IN (${List.filled(dateStrings.length, '?').join(',')})',
       whereArgs: dateStrings,
     );
 
-    // Prepare activities list
     final activities = [
       'WALKING',
       'WALKING_UPSTAIRS',
@@ -266,18 +357,14 @@ class SensorDataRepository {
       'LAYING',
     ];
 
-    // Output structure: {weekday: {activity: duration, ...}, ...}
     final Map<String, Map<String, int>> summary = {};
 
     for (int i = 0; i < last7Days.length; i++) {
       final date = dateStrings[i];
-      final weekday =
-          DateFormat('EEE').format(last7Days[i]); // 'Mon', 'Tue', etc.
+      final weekday = DateFormat('EEE').format(last7Days[i]);
 
-      // Initialize durations as 0 for all activities
       summary[weekday] = {for (var a in activities) a: 0};
 
-      // Filter results for this date
       final dayEntries = result.where((row) => row['date'] == date);
 
       for (final row in dayEntries) {
@@ -285,6 +372,7 @@ class SensorDataRepository {
         final duration = row['duration'] is int
             ? row['duration'] as int
             : int.tryParse(row['duration'].toString()) ?? 0;
+
         if (activity != null && summary[weekday]!.containsKey(activity)) {
           summary[weekday]![activity] = duration;
         }
@@ -294,15 +382,11 @@ class SensorDataRepository {
     return summary;
   }
 
-
-
   Future<Map<String, Map<String, int>>> getLast4WeeksActivitySummary() async {
     final db = await dbHelper.database;
-    // Query all weekly summaries ordered by week_id
     final List<Map<String, dynamic>> result = await db.query(
       'weekly_summary',
-      orderBy:
-          'week_id ASC', // Order from oldest to newest for chronological display
+      orderBy: 'week_id ASC',
     );
 
     final Map<String, Map<String, int>> summary = {};
@@ -321,12 +405,9 @@ class SensorDataRepository {
       final activity = row['activity']?.toString().toLowerCase() ?? 'unknown';
       final duration = row['duration'] as int;
 
-      // If this is the first time we've seen this week, add it to the map
-      // and initialize all possible activities with a duration of 0.
       summary.putIfAbsent(
           weekId, () => {for (var act in allActivities) act: 0});
 
-      // Update the duration for the specific activity from the database row.
       if (summary[weekId]!.containsKey(activity)) {
         summary[weekId]![activity] = duration;
       }

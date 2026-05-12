@@ -3,8 +3,7 @@ import 'package:fitwatch/globals.dart' as globals;
 
 Future<String> getInitialRoute() async {
   SharedPreferences prefs = await SharedPreferences.getInstance();
-  if ((prefs.containsKey('uid')) &&
-      (prefs.containsKey('name')) &&
+  if ((prefs.containsKey('name')) &&
       prefs.containsKey('age') &&
       (prefs.containsKey('height')) &&
       (prefs.containsKey('weight'))) {
@@ -14,10 +13,10 @@ Future<String> getInitialRoute() async {
   }
 }
 
-saveUid(String uid) async {
-  SharedPreferences prefs = await SharedPreferences.getInstance();
-  prefs.setString('uid', uid);
-}
+// saveUid(String uid) async {
+//   SharedPreferences prefs = await SharedPreferences.getInstance();
+//   prefs.setString('uid', uid);
+// }
 
 Future<void> saveDetails(
     String name, String age, String height, String weight) async {

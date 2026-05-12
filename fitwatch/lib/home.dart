@@ -5,29 +5,29 @@ import 'package:fitwatch/activityPage.dart';
 import 'package:fitwatch/analysis.dart';
 import 'package:fitwatch/dataLogs.dart';
 import 'package:fitwatch/profilePage.dart';
-// import 'package:fitwatch/utilities/databaseHelper.dart';
+import 'package:fitwatch/utilities/activity_provider.dart';
+import 'package:fitwatch/utilities/prediction_provider.dart';
 import 'package:fitwatch/utilities/sensorDataRepository.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
-import 'package:mqtt_client/mqtt_client.dart';
-// import 'package:mqtt_client/mqtt_server_client.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
-// import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'package:geolocator/geolocator.dart';
 
 import 'package:fitwatch/globals.dart' as globals;
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 enum ConnectionType { bluetooth, mqtt }
 
-class HomePage extends StatefulWidget {
+class HomePage extends ConsumerStatefulWidget {
   const HomePage({super.key});
 
   @override
-  State<HomePage> createState() => _HomePage();
+  ConsumerState<HomePage> createState() => _HomePage();
 }
 
-class _HomePage extends State<HomePage> {
+class _HomePage extends ConsumerState<HomePage> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   // late BuildContext _scaffoldContext;
@@ -42,7 +42,6 @@ class _HomePage extends State<HomePage> {
   //     SensorDataRepository(DatabaseHelper.instance);
   ConnectionType? selectedConnection;
 
-  String? _currentActivity;
   bool _isCollecting = false;
 
   final List<Map<String, dynamic>> _newDataBuffer = [];
@@ -53,11 +52,22 @@ class _HomePage extends State<HomePage> {
   StreamSubscription? _btStateSubscription;
   bool _isScanning = false;
   PersistentBottomSheetController? _bottomSheetController;
-  StreamSubscription<List<int>>? _bleDataSubscription;
-  bool _isSubscribed = false;
   // final _bleDataBuffer = <Map<String, dynamic>>[]; //Buffer for ble data
-  final List<Map<String, dynamic>> _bleDataBuffer = [];
-  Timer? _bleBufferTimer;
+  // --- DUAL DEVICE STATE MANAGEMENT ---
+  BluetoothDevice? _device1;
+  BluetoothDevice? _device2;
+  StreamSubscription<List<int>>? _sub1;
+  StreamSubscription<List<int>>? _sub2;
+
+  // Buffers to hold the LATEST value from each device
+  Map<String, dynamic> _lastDataDevice1 = {};
+  Map<String, dynamic> _lastDataDevice2 = {};
+
+  // --- NEW BUFFERS (Replace old _newDataBuffer logic) ---
+  final List<Map<String, dynamic>> _bufferDevice1 = [];
+  final List<Map<String, dynamic>> _bufferDevice2 = [];
+  static const int _batchSize = 50; // Triggers DB write every 50 packets
+  DateTime? _sessionStartTime; // Efficiently track duration
 
   @override
   void initState() {
@@ -83,6 +93,7 @@ class _HomePage extends State<HomePage> {
 
   //   await prefs.setString('sensor_data_history', jsonEncode(_dataHistory));
   // }
+  void Function(void Function())? _sheetSetState;
 
   Future<void> startScanning() async {
     try {
@@ -102,15 +113,14 @@ class _HomePage extends State<HomePage> {
           if (!_recordList
               .any((r) => r.device.remoteId == result.device.remoteId)) {
             _recordList.add(result);
+            _sheetSetState?.call(() {});
             updated = true;
             print('Found ${result.device.advName}');
           }
         }
         if (updated) {
           setState(() {
-            if (_bottomSheetController == null) {
-              _bottomSheetController = _showDeviceListSheet();
-            }
+            _bottomSheetController ??= _showDeviceListSheet();
           });
         }
       });
@@ -188,226 +198,303 @@ class _HomePage extends State<HomePage> {
     // subscription.cancel();
   }
 
-  Future<void> _discoverServices(BluetoothDevice device) async {
+  Future<void> _discoverServices(BluetoothDevice device, int slotIndex) async {
     try {
-      List<BluetoothService> services = await device
-          .discoverServices(); //this returns a list of available GATT services
+      List<BluetoothService> services = await device.discoverServices();
 
-      // Find the specific service (FE00)
+      // Find Service
       BluetoothService? targetService;
-      for (BluetoothService s in services) {
-        print("Service: ${s.serviceUuid}");
-        for (BluetoothCharacteristic c in s.characteristics) {
-          print("  Char: ${c.characteristicUuid}");
-        }
-      }
-
       try {
-        // targetService = services.firstWhere((service) =>
-        //     service.serviceUuid.toString().toUpperCase() == 'FE00');
         targetService = services.firstWhere((service) => service.serviceUuid
             .toString()
             .toLowerCase()
             .replaceAll('-', '')
             .contains("4fafc20"));
-        // 4fafc201-1fb5-459e-8fcc-c5c9c331914b
       } catch (e) {
-        print('4fafc201-1fb5-459e-8fcc-c5c9c331914b service not found');
+        print('Service not found for Device $slotIndex');
         return;
       }
 
-      print("Found service: ${targetService.serviceUuid}");
-
-      // Find the specific characteristic (FE01)
+      // Find Characteristic
       BluetoothCharacteristic? targetChar;
       try {
-        // targetChar = targetService.characteristics.firstWhere(
-        //     (c) => c.characteristicUuid.toString().toUpperCase() == 'FE01');
         targetChar = targetService.characteristics.firstWhere((c) =>
             c.characteristicUuid.toString().toLowerCase().contains("beb5483e"));
       } catch (e) {
-        print('beb5483e characteristic not found');
+        print('Characteristic not found for Device $slotIndex');
         return;
       }
 
-      print("Found characteristic: ${targetChar.characteristicUuid}");
+      print(
+          "Found characteristic for Slot $slotIndex: ${targetChar.characteristicUuid}");
 
-      //process initial read if available
+      // 1. Process Initial Read (Gets data immediately without waiting for first notification)
       if (targetChar.properties.read) {
-        await _processInitialBleRead(targetChar);
+        await _processInitialBleRead(targetChar, slotIndex);
       }
 
-      // Setup notifications for continuous data
-      if (targetChar.properties.notify && !_isSubscribed) {
-        await _setupBleNotifications(targetChar);
+      // 2. Setup Notifications (Uses the helper we just fixed)
+      if (targetChar.properties.notify) {
+        await _setupBleNotifications(targetChar, slotIndex);
       }
     } catch (e) {
-      print('Error discovering services: $e');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('BLE Error: ${e.toString()}')),
-      );
+      print("Discovery Error: $e");
     }
   }
 
   Future<void> _processInitialBleRead(
-      BluetoothCharacteristic characteristic) async {
+      BluetoothCharacteristic characteristic, int slotIndex) async {
     try {
       List<int> value = await characteristic.read();
-      _processIncomingBleData(value);
+      _processPacket(value, slotIndex); // UPDATED CALL
     } catch (e) {
-      print('Error reading characteristic: $e');
+      print('Error reading characteristic for Slot $slotIndex: $e');
     }
   }
 
   Future<void> _setupBleNotifications(
-      BluetoothCharacteristic characteristic) async {
-    // Cancel any existing subscription
-    await _bleDataSubscription?.cancel();
+      BluetoothCharacteristic characteristic, int slotIndex) async {
+    if (slotIndex == 1) {
+      await _sub1?.cancel();
+    } else {
+      await _sub2?.cancel();
+    }
 
-    _bleDataSubscription = characteristic.onValueReceived.listen((value) {
-      _processIncomingBleData(value);
+    final subscription = characteristic.onValueReceived.listen((value) {
+      _processPacket(value, slotIndex); // UPDATED CALL
     });
+
+    if (slotIndex == 1) {
+      _sub1 = subscription;
+    } else {
+      _sub2 = subscription;
+    }
 
     try {
       await characteristic.setNotifyValue(true);
-      _isSubscribed = true;
-      print('BLE Notifications enabled');
-
-      // Setup buffer processing for high-frequency data
-      _bleBufferTimer?.cancel();
-      _bleBufferTimer = Timer.periodic(Duration(milliseconds: 100), (timer) {
-        if (_bleDataBuffer.isNotEmpty && _isCollecting) {
-          setState(() {
-            // _newDataBuffer.insertAll(0, _bleDataBuffer);
-            _bleDataBuffer.clear();
-          });
-        }
-      });
+      print('BLE Notifications enabled for Slot $slotIndex');
     } catch (e) {
       print('Error enabling BLE notifications: $e');
     }
   }
 
-  void _processIncomingBleData(List<int> value) async {
+  // Future<void> _flushBufferToDatabase() async {
+  //   // 1. Create a safe copy of the data to write
+  //   if (_dbBatchBuffer.isEmpty) return;
+
+  //   final List<Map<String, dynamic>> batchToWrite = List.from(_dbBatchBuffer);
+
+  //   // 2. Clear the main buffer immediately so new data can come in
+  //   _dbBatchBuffer.clear();
+
+  //   //print("Flushing ${batchToWrite.length} records to DB...");
+
+  //   // 3. Write to DB using the method you just added
+  //   // Note: This happens asynchronously, so it won't freeze the UI
+  //   await _sensorRepo.insertBatch(batchToWrite);
+  // }
+
+  static const Map<int, String> activityLabelMap = {
+    0: 'Walking',
+    1: 'Running',
+    2: 'Sitting',
+    3: 'Standing',
+    4: 'Stair Down',
+    5: 'Stair Up',
+  };
+  // Add this to your class variables
+  final List<Map<String, dynamic>> _dbBatchBuffer = [];
+
+  void _processPacket(List<int> bytes, int slotIndex) {
+    if (!_isCollecting) return;
+
     try {
-      String dataString = String.fromCharCodes(value).trim();
-      // print("Received CSV: $dataString");
+      final String dataString = String.fromCharCodes(bytes).trim();
+      if (dataString.isEmpty) return;
 
-      List<String> fields = dataString.split(',');
+      final List<String> fields = dataString.split(',');
 
-      if (fields.length != 13) {
-        print("Unexpected number of fields: ${fields.length}");
-        return;
+      // Ensure we have the minimum fields required for a prediction (index 2)
+      if (fields.length < 3) return;
+
+      // 1. Update the Prediction Provider immediately
+      // We use tryParse to avoid crashes if the hardware sends malformed strings
+      final int? label = int.tryParse(fields[2]);
+      if (label != null) {
+        // Use the notifier to update the state so listeners (like DataLogs) are alerted
+        ref.read(predictionProvider.notifier).state = label;
       }
 
-      // String timestamp = DateTime.now().toString();
-      String timestamp = DateTime.now().toIso8601String();
-      int batteryPercent = int.parse(fields[0]);
-      int imuTimestamp = int.parse(fields[1]);
-      int label = int.parse(fields[2]);
-      int stepCount = int.parse(fields[3]);
-      double distance = double.parse(fields[4]);
-      double speed = double.parse(fields[5]);
-      double accelMag = double.parse(fields[6]);
-      double accX = double.parse(fields[7]);
-      double accY = double.parse(fields[8]);
-      double accZ = double.parse(fields[9]);
-      double gyroX = double.parse(fields[10]);
-      double gyroY = double.parse(fields[11]);
-      double gyroZ = double.parse(fields[12]);
+      // 2. Validate full packet length for database logging
+      if (fields.length != 14) return;
 
-      // print(
-      //     "timestamp: $timestamp, IMU: $imuTimestamp, Steps: $stepCount, Speed: ${speed.toStringAsFixed(2)} m/s");
-      // print("Accel Mag: $accelMag | X: $accX, Y: $accY, Z: $accZ");
-      // print("Gyro: X: $gyroX, Y: $gyroY, Z: $gyroZ");
+      final Map<String, dynamic> logEntry = {
+        'timestamp': DateTime.now().toIso8601String(),
+        'activity': ref.read(activityProvider) ?? 'Unknown',
+        'battery': int.tryParse(fields[0]) ?? 0,
+        'imu_ts': int.tryParse(fields[1]) ?? 0,
+        'label': label,
+        'predicted_activity': int.tryParse(fields[3]) ?? 0,
+        'steps': int.tryParse(fields[4]) ?? 0,
+        'dist': double.tryParse(fields[5]) ?? 0.0,
+        'speed': double.tryParse(fields[6]) ?? 0.0,
+        'mag': double.tryParse(fields[7]) ?? 0.0,
+        'ax': double.tryParse(fields[8]) ?? 0.0,
+        'ay': double.tryParse(fields[9]) ?? 0.0,
+        'az': double.tryParse(fields[10]) ?? 0.0,
+        'gx': double.tryParse(fields[11]) ?? 0.0,
+        'gy': double.tryParse(fields[12]) ?? 0.0,
+        'gz': double.tryParse(fields[13]) ?? 0.0,
+      };
 
-      // only store data if _isCollecting is true
-      // if (_isCollecting) {
-      //   _bleDataBuffer.add({
-      //     'timestamp': timestamp,
-      //     'imuTimestamp': imuTimestamp,
-      //     'label': label,
-      //     'stepCount': stepCount,
-      //     'distance': distance,
-      //     'speed': speed,
-      //     'accelMag': accelMag,
-      //     'acc_X': accX,
-      //     'acc_Y': accY,
-      //     'acc_Z': accZ,
-      //     'gyro_X': gyroX,
-      //     'gyro_Y': gyroY,
-      //     'gyro_Z': gyroZ,
-      //     'activity': _currentActivity ?? '',
-      //   });
-      if (_isCollecting) {
-        final logEntry = {
-          'timestamp': timestamp,
-          'imu_timestamp': imuTimestamp,
-          'label': label,
-          'step_count': stepCount,
-          'distance': distance,
-          'speed': speed,
-          'accel_mag': accelMag,
-          'acc_x': accX,
-          'acc_y': accY,
-          'acc_z': accZ,
-          'gyro_x': gyroX,
-          'gyro_y': gyroY,
-          'gyro_z': gyroZ,
-          'activity': _currentActivity ?? '',
-          'battery_percent': batteryPercent,
-        };
-        _newDataBuffer
-            .add(logEntry); // Used for in-memory analysis or duration calc
-
-        // print(jsonEncode(_bleDataBuffer.last));
-
-        // print(jsonEncode(logEntry));
-        // Insert into SQLite
-        await _sensorRepo.insertRawData(logEntry);
+      // 3. Buffer management
+      if (slotIndex == 1) {
+        _bufferDevice1.add(logEntry);
+        if (_bufferDevice1.length >= _batchSize) _flushDevice1();
+      } else {
+        _bufferDevice2.add(logEntry);
+        if (_bufferDevice2.length >= _batchSize) _flushDevice2();
       }
     } catch (e) {
-      // print("Data processing error: $e");
+      print("Parse Error in HomePage: $e");
     }
   }
 
+  Future<void> _flushDevice1() async {
+    if (_bufferDevice1.isEmpty) return;
+    // Create a copy to write asynchronously
+    final batch = List<Map<String, dynamic>>.from(_bufferDevice1);
+    _bufferDevice1.clear();
+
+    // Write to the specific table for Device 1
+    await _sensorRepo.insertBatch('device1_logs', batch);
+  }
+
+  Future<void> _flushDevice2() async {
+    if (_bufferDevice2.isEmpty) return;
+    final batch = List<Map<String, dynamic>>.from(_bufferDevice2);
+    _bufferDevice2.clear();
+
+    // Write to the specific table for Device 2
+    await _sensorRepo.insertBatch('device2_logs', batch);
+  }
+
+  // void _createMergedLogEntry() {
+  //   final String timestamp = DateTime.now().toIso8601String();
+  //   final activity = ref.read(activityProvider) ?? 'Unknown';
+
+  //   // 1. Combine maps (this initially includes d1_activity and d2_activity)
+  //   final Map<String, dynamic> mergedLog = {
+  //     'timestamp': timestamp,
+  //     'activity': activity,
+  //     ..._lastDataDevice1, // Spreads d1_ keys
+  //     ..._lastDataDevice2, // Spreads d2_ keys
+  //   };
+
+  //   // 2. Extract the specific strings (default to 'Wait' if missing)
+  //   // String act1 = mergedLog['d1_activity'] ?? 'Wait';
+  //   // String act2 = mergedLog['d2_activity'] ?? 'Wait';
+
+  //   // // 3. Create the combined string for the valid 'activity' column
+  //   // String combinedActivity;
+  //   // if (act1 == 'Wait' && act2 == 'Wait') {
+  //   //   combinedActivity = 'Wait';
+  //   // } else if (act1 == act2) {
+  //   //   combinedActivity = act1; // Both agree (e.g. "Walking")
+  //   // } else if (act1 == 'Wait') {
+  //   //   combinedActivity = act2; // Only Device 2 active
+  //   // } else if (act2 == 'Wait') {
+  //   //   combinedActivity = act1; // Only Device 1 active
+  //   // } else {
+  //   //   combinedActivity = "$act1 | $act2"; // Conflict (e.g. "Walking | Running")
+  //   // }
+
+  //   // // 4. Set the valid database column
+  //   // mergedLog['activity'] = combinedActivity;
+
+  //   // // 5. ⚠️ CRITICAL: Remove keys that don't exist in the database table
+  //   mergedLog.remove('d1_activity');
+  //   mergedLog.remove('d2_activity');
+
+  //   _dbBatchBuffer.add(mergedLog);
+
+  //   // 4. Check if buffer is full (Trigger the Batch Insert)
+  //   if (_dbBatchBuffer.length >= 100) {
+  //     _flushBufferToDatabase();
+  //   }
+
+  //   //_sensorRepo.insertRawData(mergedLog);
+  // }
+
 //Tap on any device -> stop the ongoing scanning process and then connect to the device
   Future<void> _connectToDevice(BluetoothDevice device) async {
+    // 1. Check if we have a slot available
+    int slotIndex = 0;
+    if (_device1 == null) {
+      slotIndex = 1;
+    } else if (_device2 == null) {
+      slotIndex = 2;
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Max 2 devices connected")));
+      return;
+    }
+
     try {
       FlutterBluePlus.stopScan();
 
       await device.connect();
       await device.requestMtu(256);
-      device.connectionState.listen((BluetoothConnectionState state) async {
-        if (state == BluetoothConnectionState.connected) {
-          // print("Device is connected!");
-          setState(() {
-            _status = "BLEconnected";
-          });
-          globals.isConnectedBle = true;
-          _discoverServices(device);
-        } else if (state == BluetoothConnectionState.disconnected) {
-          // print("Device disconnected");
-          setState(() {
-            _status = "BLEdisconnected";
-          });
-          await _cleanUpBleResources();
+
+      device.connectionState.listen((BluetoothConnectionState state) {
+        if (state == BluetoothConnectionState.disconnected) {
+          _handleDisconnection(device);
         }
       });
+
+      setState(() {
+        if (slotIndex == 1) _device1 = device;
+        if (slotIndex == 2) _device2 = device;
+
+        // Update Status String based on connections
+        if (_device1 != null && _device2 != null) {
+          _status = "Both Connected";
+        } else {
+          _status = "Device $slotIndex Connected";
+        }
+        globals.isConnectedBle = true;
+      });
+
+      _showConnectionSuccessDialog(device, slotIndex);
+
+      // Pass the slot index so we know which data buffer to fill
+      await _discoverServices(device, slotIndex);
     } catch (e) {
-      // print("Error connecting to device: $e");
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Connection Error: ${e.toString()}')),
-      );
+      print('Connection Error: $e');
     }
   }
 
-  //cleanup method
-  Future<void> _cleanUpBleResources() async {
-    _bleBufferTimer?.cancel();
-    await _bleDataSubscription?.cancel();
-    _isSubscribed = false;
-    _bleDataBuffer.clear();
+  void _handleDisconnection(BluetoothDevice device) {
+    if (!mounted) return;
+    setState(() {
+      if (_device1 == device) {
+        _device1 = null;
+        _sub1?.cancel();
+        _lastDataDevice1.clear();
+      } else if (_device2 == device) {
+        _device2 = null;
+        _sub2?.cancel();
+        _lastDataDevice2.clear();
+      }
+
+      if (_device1 == null && _device2 == null) {
+        _status = "Disconnected";
+        globals.isConnectedBle = false;
+        _isCollecting = false;
+      } else {
+        _status = "Partial Connection";
+      }
+    });
   }
 
   /*Future<void> _connectToMqtt() async {
@@ -466,66 +553,50 @@ class _HomePage extends State<HomePage> {
     setState(() => _status = "Disconnected");
   }
 
-  void _startCollection(String activity) {
+  void _startCollection() {
     setState(() {
-      _currentActivity = activity;
       _isCollecting = true;
+      _sessionStartTime = DateTime.now(); // Mark start time
+
+      // Clear buffers so we don't save old data
+      _bufferDevice1.clear();
+      _bufferDevice2.clear();
     });
+    WakelockPlus.enable();
   }
 
   void _stopCollection() async {
     setState(() {
       _isCollecting = false;
-      // Merge buffer with main history
-      // _dataHistory.insertAll(0, _newDataBuffer);
-      // _newDataBuffer.clear();
-      // _saveData();
     });
+    WakelockPlus.disable();
 
-    if (_newDataBuffer.isEmpty) return;
-    print("New data buffer length: ${_newDataBuffer.length}");
+    // 1. Flush any data remaining in the buffers
+    await Future.wait([
+      _flushDevice1(),
+      _flushDevice2(),
+    ]);
 
-    // Store all new logs to database
-    // for (final log in _newDataBuffer) {
-    //   await _sensorRepo.insertRawData(log);
-    // }
-
-    // Group the _newDataBuffer by activity
-    final Map<String, List<Map<String, dynamic>>> groupedByActivity = {};
-
-    for (final log in _newDataBuffer) {
-      final activity = log['activity'] ?? '';
-      groupedByActivity.putIfAbsent(activity, () => []).add(log);
-    }
-
-    final now = DateTime.now();
-    final today =
-        "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
-    final weekId = _sensorRepo.getWeekId(now);
-
-    for (final entry in groupedByActivity.entries) {
-      final activity = entry.key;
-      final logs = entry.value;
-
-      if (logs.length < 2) continue; // not enough data to measure time
-
-      // Sort logs by timestamp
-      logs.sort((a, b) => DateTime.parse(a['timestamp'])
-          .compareTo(DateTime.parse(b['timestamp'])));
-
-      final start = DateTime.parse(logs.first['timestamp']);
-      final end = DateTime.parse(logs.last['timestamp']);
-      final durationSeconds = end.difference(start).inSeconds;
+    // 2. Calculate duration efficiently (Start Time vs End Time)
+    if (_sessionStartTime != null) {
+      final now = DateTime.now();
+      final durationSeconds = now.difference(_sessionStartTime!).inSeconds;
+      final currentActivity = ref.read(activityProvider) ?? 'Unknown';
 
       if (durationSeconds > 0) {
-        await _sensorRepo.updateDailySummary(today, activity, durationSeconds);
+        final today =
+            "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
+        final weekId = _sensorRepo.getWeekId(now);
+
+        await _sensorRepo.updateDailySummary(
+            today, currentActivity, durationSeconds);
         await _sensorRepo.updateWeeklySummary(
-            weekId, activity, durationSeconds);
+            weekId, currentActivity, durationSeconds);
       }
     }
 
+    // 3. Cleanup old data
     await _sensorRepo.cleanupOldData();
-    _newDataBuffer.clear();
   }
 
   void _updateData(String payload) {
@@ -625,13 +696,13 @@ class _HomePage extends State<HomePage> {
             icon: Icon(Icons.insights_outlined),
             label: 'Data',
           ),
-          NavigationDestination(
-              selectedIcon: Icon(
-                Icons.analytics,
-                color: Colors.white,
-              ),
-              icon: Icon(Icons.analytics_outlined),
-              label: 'Analysis'),
+          // NavigationDestination(
+          //     selectedIcon: Icon(
+          //       Icons.analytics,
+          //       color: Colors.white,
+          //     ),
+          //     icon: Icon(Icons.analytics_outlined),
+          //     label: 'Analysis'),
           NavigationDestination(
             selectedIcon: Icon(
               Icons.person,
@@ -663,12 +734,12 @@ class _HomePage extends State<HomePage> {
                   sensorRepo: _sensorRepo,
                   status: _status,
                 ),
-                AnalysisScreen(
-                  // dataHistory: _isCollecting
-                  //     ? [..._newDataBuffer, ..._dataHistory]
-                  //     : _dataHistory,
-                  status: _status,
-                ),
+                // AnalysisScreen(
+                //   // dataHistory: _isCollecting
+                //   //     ? [..._newDataBuffer, ..._dataHistory]
+                //   //     : _dataHistory,
+                //   status: _status,
+                // ),
                 Profile(),
               ],
             ),
@@ -679,53 +750,133 @@ class _HomePage extends State<HomePage> {
   }
 
   PersistentBottomSheetController? _showDeviceListSheet() {
-    return _scaffoldKey.currentState?.showBottomSheet(
+    final controller = _scaffoldKey.currentState?.showBottomSheet(
       elevation: 10,
-      (context) => Container(
-        height: MediaQuery.of(context).size.height * 0.5,
-        padding: EdgeInsets.all(16),
-        child: Column(
-          children: [
-            Text('Available Devices', style: TextStyle(fontSize: 18)),
-            SizedBox(height: 10),
-            Expanded(
-              child: _recordList.isEmpty
-                  ? Center(child: Text("No devices found"))
-                  : ListView.builder(
-                      itemCount: _recordList.length,
-                      itemBuilder: (context, index) {
-                        final device = _recordList[index].device;
-                        return Card(
-                          child: ListTile(
-                            title: Text(device.advName.isNotEmpty
-                                ? device.advName
-                                : 'Unknown Device'),
-                            subtitle: Text(device.remoteId.toString()),
-                            onTap: () async {
-                              await _connectToDevice(device);
-                              if (_bottomSheetController != null) {
-                                _bottomSheetController!.close();
-                                _bottomSheetController = null;
-                              }
+      (context) {
+        return StatefulBuilder(
+          builder: (context, setState) {
+            _sheetSetState = setState;
+
+            return Container(
+              height: MediaQuery.of(context).size.height * 0.5,
+              padding: const EdgeInsets.all(16),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+                boxShadow: [BoxShadow(blurRadius: 10, color: Colors.black12)],
+              ),
+              child: Column(
+                children: [
+                  // --- HEADER ---
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Available Devices',
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.bold),
+                      ),
+                      Row(
+                        children: [
+                          Icon(Icons.bluetooth,
+                              color: _device1 != null
+                                  ? Colors.blue
+                                  : Colors.grey[300]),
+                          const SizedBox(width: 4),
+                          Icon(Icons.bluetooth,
+                              color: _device2 != null
+                                  ? Colors.blue
+                                  : Colors.grey[300]),
+                        ],
+                      )
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  const Divider(),
+
+                  // --- LIST ---
+                  Expanded(
+                    child: _recordList.isEmpty
+                        ? const Center(child: Text("Scanning..."))
+                        : ListView.builder(
+                            itemCount: _recordList.length,
+                            itemBuilder: (context, index) {
+                              final result = _recordList[index];
+                              final device = result.device;
+
+                              bool isConnected =
+                                  (_device1?.remoteId == device.remoteId) ||
+                                      (_device2?.remoteId == device.remoteId);
+
+                              return Card(
+                                color: isConnected
+                                    ? Colors.green[50]
+                                    : Colors.white,
+                                elevation: 1,
+                                child: ListTile(
+                                  title: Text(device.advName.isNotEmpty
+                                      ? device.advName
+                                      : 'Unknown'),
+                                  subtitle: Text(device.remoteId.toString()),
+                                  trailing: isConnected
+                                      ? const Icon(Icons.check_circle,
+                                          color: Colors.green)
+                                      : null,
+                                  onTap: isConnected
+                                      ? null
+                                      : () async {
+                                          await _connectToDevice(device);
+                                          setState(() {});
+                                        },
+                                ),
+                              );
                             },
                           ),
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    controller?.closed.then((_) {
+      if (mounted) {
+        setState(() {
+          _bottomSheetController = null;
+          _sheetSetState = null;
+        });
+      }
+    });
+
+    return controller;
+  }
+
+  void _showConnectionSuccessDialog(BluetoothDevice device, int slotIndex) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text("Connected!"),
+        content: Text("Device linked to Slot $slotIndex"),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text("OK"),
+          ),
+        ],
       ),
     );
   }
 
   @override
   void dispose() {
-    _cleanUpBleResources();
-    _bottomSheetController?.close(); // Important!
+    _bottomSheetController?.close();
     _btStateSubscription?.cancel();
-    /*_mqttSubscription?.cancel();*/
-    /* _client.disconnect();*/
+    _sub1?.cancel();
+    _sub2?.cancel();
     super.dispose();
+    WakelockPlus.disable();
   }
 }

@@ -1,12 +1,10 @@
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
-//class to manage the creation, initialization and access to the SQLite database
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
 
-  //private constructor to get a singleton instance of the DatabaseHelper
   DatabaseHelper._init();
 
   Future<Database> get database async {
@@ -21,38 +19,90 @@ class DatabaseHelper {
 
     return await openDatabase(
       path,
-      version: 1,
+      version: 4,
       onCreate: _createDB,
+      onUpgrade: _onUpgrade,
     );
   }
 
-  //defines the schema of the database by creating three tables
+  // Handle migration logic
+  Future _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 3) {
+      // Logic for older versions (Transition to split tables)
+      await db.execute("DROP TABLE IF EXISTS raw_logs");
+      await db.execute("DROP TABLE IF EXISTS device1_logs");
+      await db.execute("DROP TABLE IF EXISTS device2_logs");
+      await _createDeviceTables(db);
+    }
+
+    if (oldVersion == 3) {
+      // Add the new column to existing tables without deleting data
+      try {
+        await db.execute(
+            "ALTER TABLE device1_logs ADD COLUMN predicted_activity INTEGER DEFAULT 0");
+        await db.execute(
+            "ALTER TABLE device2_logs ADD COLUMN predicted_activity INTEGER DEFAULT 0");
+      } catch (e) {
+        print("Migration Error (Column might already exist): $e");
+      }
+    }
+
+    // Ensure summary tables exist
+    await _createSummaryTables(db);
+  }
+
   Future _createDB(Database db, int version) async {
-    // Raw logs table
+    await _createDeviceTables(db);
+    await _createSummaryTables(db);
+  }
+
+  // --- NEW SEPARATE TABLES SCHEMA ---
+
+  Future _createDeviceTables(Database db) async {
+    // UPDATED SCHEMA: Added predicted_activity
+    const String commonColumns = '''
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      timestamp TEXT NOT NULL,
+      activity TEXT,
+      battery INTEGER,
+      imu_ts INTEGER,
+      label INTEGER,
+      predicted_activity INTEGER, 
+      steps INTEGER,
+      dist REAL,
+      speed REAL,
+      mag REAL,
+      ax REAL,
+      ay REAL,
+      az REAL,
+      gx REAL,
+      gy REAL,
+      gz REAL
+    ''';
+
+    // Create Device 1 Table
     await db.execute('''
-      CREATE TABLE raw_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TEXT NOT NULL,
-        imu_timestamp INTEGER,
-        label INTEGER,
-        step_count INTEGER,
-        distance REAL,
-        speed REAL,
-        accel_mag REAL,
-        acc_x REAL,
-        acc_y REAL,
-        acc_z REAL,
-        gyro_x REAL,
-        gyro_y REAL,
-        gyro_z REAL,
-        activity TEXT,
-        battery_percent INTEGER
+      CREATE TABLE device1_logs (
+        $commonColumns
       )
     ''');
 
-    // Daily summary table
+    // Create Device 2 Table
     await db.execute('''
-      CREATE TABLE daily_summary (
+      CREATE TABLE device2_logs (
+        $commonColumns
+      )
+    ''');
+
+    // Create Indices
+    await db.execute('CREATE INDEX idx_d1_ts ON device1_logs(timestamp)');
+    await db.execute('CREATE INDEX idx_d2_ts ON device2_logs(timestamp)');
+  }
+
+  // --- SUMMARIES (Unchanged) ---
+  Future _createSummaryTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS daily_summary (
         date TEXT NOT NULL,
         activity TEXT NOT NULL,
         duration INTEGER NOT NULL,
@@ -60,9 +110,8 @@ class DatabaseHelper {
       )
     ''');
 
-    // Weekly summary table
     await db.execute('''
-      CREATE TABLE weekly_summary (
+      CREATE TABLE IF NOT EXISTS weekly_summary (
         week_id TEXT NOT NULL,
         activity TEXT NOT NULL,
         duration INTEGER NOT NULL,
@@ -71,7 +120,6 @@ class DatabaseHelper {
     ''');
   }
 
-  // Close the database
   Future close() async {
     final db = await instance.database;
     db.close();

@@ -733,16 +733,21 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
               showTitles: true,
               getTitlesWidget: (value, meta) {
                 final activity = allActivities[value.toInt()];
+                final formatted = activity
+                    .split('_') // Split words
+                    .map((word) =>
+                        word[0].toUpperCase() + word.substring(1)) // Capitalize
+                    .join('\n');
                 return Padding(
                   padding: const EdgeInsets.only(top: 6.0),
                   child: Text(
-                    activity.split('_').map((s) => s[0].toUpperCase()).join(),
+                    formatted,
                     textAlign: TextAlign.center,
                     style: const TextStyle(fontSize: 10),
                   ),
                 );
               },
-              reservedSize: 20,
+              reservedSize: 35,
             ),
           ),
           rightTitles: AxisTitles(
